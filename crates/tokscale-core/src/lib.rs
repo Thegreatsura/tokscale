@@ -531,6 +531,44 @@ fn devin_desktop_lookup_cell_for_snapshot(
     )
 }
 
+/// Snapshot of Qoder Desktop's `sessionMigration.sqlite` ledgers (and WALs).
+/// Per-transcript `.meta.json` fingerprints are excluded so every Qoder file
+/// observing the same ledger state shares one SQLite load on a cold scan.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QoderMigrationLookupSnapshot {
+    db_paths: Vec<PathBuf>,
+    related_files: Vec<message_cache::RelatedFileFingerprint>,
+}
+
+type QoderMigrationLookupCache = Mutex<
+    HashMap<QoderMigrationLookupSnapshot, Arc<OnceLock<sessions::qoder::QoderMigrationLedger>>>,
+>;
+
+fn qoder_migration_lookup_cell_for_snapshot(
+    lookup_cache: &QoderMigrationLookupCache,
+    db_paths: &[PathBuf],
+    fingerprint: &message_cache::SourceFingerprint,
+) -> Arc<OnceLock<sessions::qoder::QoderMigrationLedger>> {
+    let related_files = fingerprint
+        .related_files
+        .iter()
+        .filter(|related| related.suffix.starts_with("qoder-migration-db-"))
+        .cloned()
+        .collect();
+    let snapshot = QoderMigrationLookupSnapshot {
+        db_paths: db_paths.to_vec(),
+        related_files,
+    };
+    let mut lookups = lookup_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        lookups
+            .entry(snapshot)
+            .or_insert_with(|| Arc::new(OnceLock::new())),
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalParseOptions {
     pub home_dir: Option<String>,
@@ -4204,6 +4242,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::capy::parse_capy_file,
     );
 
+    parse_cached_lane_deduped_with_fingerprint(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::FactoryCloud,
+        sessions::factory_cloud::usage_cache_is_eligible,
+        message_cache::SourceFingerprint::check_path_samples_only,
+        sessions::factory_cloud::parse_factory_cloud_file,
+    );
+
     let grok_outcomes: Vec<CachedParseOutcome> = scan_result
         .get(ClientId::Grok)
         .par_iter()
@@ -5107,17 +5157,69 @@ fn parse_all_messages_streaming<S: MessageSink>(
     );
 
     // Parse Qoder and Qoder CN JSONL transcripts
-    parse_cached_lane_deduped_with_fingerprint(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::Qoder,
-        |_| true,
-        message_cache::SourceFingerprint::check_qoder_path_with_meta_samples_only,
-        sessions::qoder::parse_qoder_file,
-    );
+    let qoder_migration_lookups = QoderMigrationLookupCache::default();
+    let qoder_outcomes: Vec<CachedParseOutcome> = scan_result
+        .get(ClientId::Qoder)
+        .par_iter()
+        .map(|path| {
+            let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
+                message_cache::CacheIdentity::for_client(ClientId::Qoder),
+                path,
+                &source_cache,
+                pricing,
+                HistoryRetention::LiveFileOnly,
+                |path, cached| {
+                    message_cache::SourceFingerprint::check_qoder_path_with_meta_and_migration_dbs_samples_only(
+                        path,
+                        &scan_result.qoder_migration_dbs,
+                        cached,
+                    )
+                },
+                |path, fingerprint| {
+                    if scan_result.qoder_migration_dbs.is_empty() {
+                        (sessions::qoder::parse_qoder_file(path), true)
+                    } else if let Some(fingerprint) = fingerprint {
+                        let lookup_cell = qoder_migration_lookup_cell_for_snapshot(
+                            &qoder_migration_lookups,
+                            &scan_result.qoder_migration_dbs,
+                            fingerprint,
+                        );
+                        let ledger = lookup_cell.get_or_init(|| {
+                            sessions::qoder::QoderMigrationLedger::load(
+                                &scan_result.qoder_migration_dbs,
+                            )
+                        });
+                        (
+                            sessions::qoder::parse_qoder_file_with_migration_ledger(path, ledger),
+                            ledger.is_complete(),
+                        )
+                    } else {
+                        let ledger = sessions::qoder::QoderMigrationLedger::load(
+                            &scan_result.qoder_migration_dbs,
+                        );
+                        (
+                            sessions::qoder::parse_qoder_file_with_migration_ledger(path, &ledger),
+                            ledger.is_complete(),
+                        )
+                    }
+                },
+            );
+            machine_labeler.label_messages(path, &mut outcome.messages);
+            outcome
+        })
+        .collect();
+    let mut qoder_seen: HashSet<String> = HashSet::new();
+    for outcome in qoder_outcomes {
+        all_messages.extend(
+            outcome
+                .messages
+                .into_iter()
+                .filter(|message| should_keep_deduped_message(&mut qoder_seen, message)),
+        );
+        if let Some(entry) = outcome.cache_entry {
+            source_cache.insert(entry);
+        }
+    }
 
     let roocode_outcomes: Vec<CachedParseOutcome> = scan_result
         .get(ClientId::RooCode)
@@ -5371,6 +5473,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // Multiple paths can be configured through scanner extra roots, so parse
     // and dedupe all of them instead of silently ignoring non-default stores.
     let mut devin_sqlite_session_ids: HashSet<String> = HashSet::new();
+    let mut devin_local_session_ids: HashSet<String> = HashSet::new();
     if include_devin_cli {
         // Process legacy SQLite databases ahead of JSONL session logs so any
         // cross-store request_id overlap resolves deterministically in favor
@@ -5437,6 +5540,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let mut devin_cli_proof = RecountProofBuilder::default();
         for (outcome, _, is_sqlite) in devin_cli_outcomes {
             for message in outcome.messages {
+                devin_local_session_ids.insert(message.session_id.to_string());
                 if !is_sqlite
                     && sessions::devin::session_log_row_is_reported_by_desktop(
                         &desktop_last_usage,
@@ -5479,16 +5583,39 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
     for outcome in devin_desktop_outcomes {
         if include_devin_desktop {
-            all_messages.extend(
-                outcome.messages.into_iter().filter(|message| {
-                    !devin_sqlite_session_ids.contains(message.session_id.as_str())
-                }),
-            );
+            all_messages.extend(outcome.messages.into_iter().filter(|message| {
+                devin_local_session_ids.insert(message.session_id.to_string());
+                !devin_sqlite_session_ids.contains(message.session_id.as_str())
+            }));
         }
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
     }
+
+    // Devin Cloud analytics can include sessions that also have authoritative
+    // local CLI/Desktop logs. Local per-request rows win; cloud aggregate rows
+    // fill in sessions that exist only in Devin Cloud.
+    let devin_cloud_start = all_messages.len();
+    parse_cached_lane_deduped_with_fingerprint(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::DevinCloud,
+        sessions::devin_cloud::usage_cache_is_eligible,
+        message_cache::SourceFingerprint::check_path_samples_only,
+        sessions::devin_cloud::parse_devin_cloud_file,
+    );
+    if !devin_local_session_ids.is_empty() && all_messages.len() > devin_cloud_start {
+        let cloud_messages = all_messages.split_off(devin_cloud_start);
+        all_messages.extend(cloud_messages.into_iter().filter(|message| {
+            message.client.as_str() != "devin-cloud"
+                || !devin_local_session_ids.contains(message.session_id.as_str())
+        }));
+    }
+
     for db_path in scan_result.zed_db_paths() {
         let mut outcome = load_or_parse_sqlite_source(
             message_cache::CacheIdentity::for_client(ClientId::Zed),
@@ -8982,10 +9109,17 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::Qwen, qwen_count);
     messages.extend(qwen_msgs);
 
+    let qoder_migration_ledger = if scan_result.qoder_migration_dbs.is_empty() {
+        sessions::qoder::QoderMigrationLedger::default()
+    } else {
+        sessions::qoder::QoderMigrationLedger::load(&scan_result.qoder_migration_dbs)
+    };
     let qoder_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Qoder)
         .par_iter()
-        .flat_map(|path| sessions::qoder::parse_qoder_file(path))
+        .flat_map(|path| {
+            sessions::qoder::parse_qoder_file_with_migration_ledger(path, &qoder_migration_ledger)
+        })
         .collect();
     let mut qoder_seen: HashSet<String> = HashSet::new();
     let qoder_msgs: Vec<ParsedMessage> = qoder_msgs_raw
@@ -9257,6 +9391,21 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::Capy, capy_count);
     messages.extend(capy_msgs);
 
+    let factory_cloud_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::FactoryCloud)
+        .par_iter()
+        .flat_map(|path| sessions::factory_cloud::parse_factory_cloud_file(path))
+        .collect();
+    let mut factory_cloud_seen: HashSet<String> = HashSet::new();
+    let factory_cloud_msgs: Vec<ParsedMessage> = factory_cloud_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut factory_cloud_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let factory_cloud_count = summed_parsed_message_count(&factory_cloud_msgs);
+    counts.set(ClientId::FactoryCloud, factory_cloud_count);
+    messages.extend(factory_cloud_msgs);
+
     // Devin CLI SQLite + per-session JSONL usage plus Desktop ACP streams and
     // SQLite message stores. CLI stores are authoritative only when the CLI
     // client itself is selected; Desktop-only reports still use CLI metadata
@@ -9308,6 +9457,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .iter()
         .map(|message| message.session_id.clone())
         .collect();
+    let mut devin_local_session_ids: HashSet<SharedStr> = sqlite_session_ids.clone();
     let desktop_last_usage = sessions::devin::desktop_last_usage_by_session(
         devin_desktop_messages_raw
             .iter()
@@ -9329,6 +9479,9 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                         )
                     }),
             )
+            .inspect(|message| {
+                devin_local_session_ids.insert(message.session_id.clone());
+            })
             .filter(|message| should_keep_deduped_message(&mut devin_cli_seen, message))
             .collect()
     } else {
@@ -9347,6 +9500,9 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .sum();
     let devin_desktop_messages: Vec<UnifiedMessage> = devin_desktop_messages_raw
         .into_iter()
+        .inspect(|message| {
+            devin_local_session_ids.insert(message.session_id.clone());
+        })
         .filter(|message| !sqlite_session_ids.contains(&message.session_id))
         .collect();
 
@@ -9367,6 +9523,22 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::DevinDesktop, devin_desktop_count);
     messages.extend(devin_cli_parsed);
     messages.extend(devin_desktop_parsed);
+
+    let devin_cloud_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::DevinCloud)
+        .par_iter()
+        .flat_map(|path| sessions::devin_cloud::parse_devin_cloud_file(path))
+        .filter(|message| !devin_local_session_ids.contains(&message.session_id))
+        .collect();
+    let mut devin_cloud_seen: HashSet<String> = HashSet::new();
+    let devin_cloud_msgs: Vec<ParsedMessage> = devin_cloud_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut devin_cloud_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let devin_cloud_count = summed_parsed_message_count(&devin_cloud_msgs);
+    counts.set(ClientId::DevinCloud, devin_cloud_count);
+    messages.extend(devin_cloud_msgs);
 
     let codebuddy_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::CodeBuddy)
@@ -9952,6 +10124,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         duration_ms: msg.duration_ms,
         message_count: msg.message_count,
         gemini_stats_aggregate: msg.gemini_stats_aggregate,
+        cache_hit_rate_incomplete: false,
         agent: msg.agent.clone(),
         dedup_key: None,
         session_title: None,

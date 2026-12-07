@@ -1360,8 +1360,16 @@ fn detect_unix_process_candidates() -> Result<Vec<ProcessCandidate>> {
             continue;
         }
 
-        let Some(csrf_token) = extract_csrf_token(&command) else {
-            continue;
+        // Antigravity IDE 2.38+ hub language servers receive their CSRF token
+        // on stdin (`--read_host_bridge_token_from_stdin`) instead of argv, so
+        // argv extraction alone finds no token and the server is skipped.
+        // Fall back to the token recorded in the candidate's own environment.
+        let csrf_token = match extract_csrf_token(&command) {
+            Some(token) => token,
+            None => match process_env_csrf_token(pid) {
+                Some(token) => token,
+                None => continue,
+            },
         };
         let declared_port = extract_declared_port(&command);
 
@@ -1528,6 +1536,35 @@ fn extract_csrf_token(command: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Reads a CSRF token from a candidate process environment on Linux.
+///
+/// The hub language server keeps the token that answers its loopback RPC in
+/// `ANTIGRAVITY_SERVER_CSRF_TOKEN`; `agy`-spawned agent shells also carry
+/// `ANTIGRAVITY_CSRF_TOKEN`. The value is validated with the same rules as an
+/// argv token so unrelated environment content cannot pose as a candidate.
+#[cfg(target_os = "linux")]
+fn process_env_csrf_token(pid: u32) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    for name in ["ANTIGRAVITY_SERVER_CSRF_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"] {
+        let prefix = format!("{name}=");
+        let token = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
+        if let Some(token) = token {
+            if token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_env_csrf_token(_pid: u32) -> Option<String> {
+    None
 }
 
 fn extract_declared_port(command: &str) -> Option<u16> {
@@ -2035,9 +2072,22 @@ fn run_windows_powershell(script: &str) -> Result<String> {
     }
 }
 
+/// Prevent Windows console windows from flashing when spawning helper
+/// processes (`powershell`, `netstat`, `curl.exe`) from a headless GUI host;
+/// `CREATE_NO_WINDOW` is not inherited by child processes.
+#[cfg(target_os = "windows")]
+fn hide_windows_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
 fn run_command_output(program: &str, args: &[&str]) -> Result<std::process::Output> {
-    let output = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    hide_windows_console(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("Failed to run {} {}", program, args.join(" ")))?;
     Ok(output)
@@ -2492,11 +2542,13 @@ pub(crate) fn https_rpc_request(
         const MAX_CURL_STDERR_BYTES: usize = 64 * 1024;
 
         let max_time = format!("{:.3}", timeout.as_secs_f64().max(0.001));
-        let mut child = std::process::Command::new(&system32_curl)
-            .args(windows_curl_rpc_args_with_timeout(&url, &max_time))
+        let mut cmd = std::process::Command::new(&system32_curl);
+        cmd.args(windows_curl_rpc_args_with_timeout(&url, &max_time))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        hide_windows_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .with_context(|| "Failed to execute curl.exe for Windows RPC fallback")?;
 
@@ -3884,6 +3936,171 @@ mod tests {
             None,
             r"notepad.exe file.txt"
         ));
+    }
+
+    /// Spawns a `sleep` process carrying the given variables so
+    /// `process_env_csrf_token` has a real `/proc/<pid>/environ` to read.
+    /// The inherited harness environment is cleared first, so a developer
+    /// shell or CI runner that exports the Antigravity CSRF variables cannot
+    /// leak a real token into fixtures that assert on absence: the child
+    /// environment is exactly the fixture's pairs.
+    #[cfg(target_os = "linux")]
+    fn spawn_csrf_sleeper(envs: &[(&str, &str)]) -> KillOnDrop {
+        use std::process::Command;
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        cmd.env_clear();
+        for (name, value) in envs {
+            cmd.env(name, value);
+        }
+        KillOnDrop(cmd.spawn().expect("spawn sleeper"))
+    }
+
+    /// /proc/<pid>/environ can read back empty until the child's exec
+    /// settles after posix_spawn, so poll until a marker variable is
+    /// visible instead of asserting on the first instant.
+    #[cfg(target_os = "linux")]
+    fn wait_for_sleeper_environ(guard: &KillOnDrop) -> bool {
+        let needle = b"TOKSCALE_TEST_ENV_SETTLED=1";
+        for _ in 0..50 {
+            if let Ok(environ) = std::fs::read(format!("/proc/{}/environ", guard.0.id())) {
+                if environ
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry == needle)
+                {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Regression: the fixture sleeper must run with exactly the environment
+    /// the fixture specifies. `Command` otherwise inherits the whole harness
+    /// environment, and a shell or CI runner that exports the Antigravity
+    /// CSRF variables would hand a real token to fixtures that assert on
+    /// absence. Exact equality (not mere absence of the two names) fails on
+    /// every machine if the environment clearing is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_csrf_sleeper_environment_is_exactly_the_fixture() {
+        let guard = spawn_csrf_sleeper(&[("TOKSCALE_TEST_ENV_SETTLED", "1")]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+        let environ = std::fs::read(format!("/proc/{}/environ", guard.0.id())).unwrap();
+        let mut entries: Vec<Vec<u8>> = environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.to_vec())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![b"TOKSCALE_TEST_ENV_SETTLED=1".to_vec()],
+            "fixture sleeper inherited environment entries"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_reads_server_token_from_environment() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_falls_back_to_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_prefers_server_token_over_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_rejects_short_and_non_hex_values() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            (
+                "ANTIGRAVITY_CSRF_TOKEN",
+                "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_skips_invalid_server_token_for_valid_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_ignores_unrelated_variables() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("OTHER_TOKEN", "48bae936-eab4-4b1d-afdb-3d20ca8ec785"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct KillOnDrop(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[test]
