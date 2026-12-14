@@ -2,7 +2,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -1129,6 +1129,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1179,6 +1180,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1845,6 +1847,60 @@ fn test_codex_activity_command_help() {
         .stdout(predicate::str::contains(
             "opt-in Codex account-activity snapshot",
         ));
+}
+
+#[test]
+fn test_codex_activity_thread_is_supplemental() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let id = "019fc8ab-1fb2-7000-8000-000000000123";
+    let mut cmd = cmd_with_home(home.path());
+    cmd.env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "thread-activity")
+        .args([
+            "--no-spinner",
+            "codex",
+            "activity",
+            "--thread",
+            &id.to_uppercase(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Total: 140"))
+        .stdout(predicate::str::contains("Total: N/A"))
+        .stdout(predicate::str::contains("Lifetime tokens").not());
+
+    let output = cmd.arg("--json").assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert!(json.get("codexAccountActivity").is_none());
+    let thread = &json["codexThreadActivity"];
+    assert_eq!(thread["status"], "available");
+    assert_eq!(thread["threadId"], id);
+    assert!(thread["fetchedAt"].is_string());
+    assert!(thread.get("lifetimeTokens").is_none());
+    let groups = &thread["groups"];
+    assert_eq!(groups[0]["totalTokens"], 140);
+    assert_eq!(groups[0]["cachedInputTokens"], 20);
+    assert!(groups[0].get("estimatedUsageCreditsMicros").is_none());
+    assert_eq!(groups[1]["inputTokens"], 0);
+    assert!(groups[1]["totalTokens"].is_null());
+}
+
+#[test]
+fn test_codex_activity_rejects_task_id_before_launching_codex() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let marker = home.path().join("invoked");
+    cmd_with_home(home.path())
+        .env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "record-invocation")
+        .env("TOKSCALE_FAKE_CODEX_INVOCATION_FILE", &marker)
+        .args(["--no-spinner", "codex", "activity", "--thread", "task_123"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--thread"));
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -4003,6 +4059,106 @@ fn test_models_json_offline_without_pricing_cache_still_succeeds() {
         (total_cost - 0.10).abs() < 1e-9,
         "unexpected totalCost without pricing: {total_cost}"
     );
+}
+
+#[test]
+fn test_factory_cloud_local_reports_ignore_unverified_sidecar() {
+    let real_home = TempDir::new().unwrap();
+    let report_home = TempDir::new().unwrap();
+    let report_home_path = report_home.path().to_str().unwrap();
+    let cache = PathBuf::from(
+        tokscale_core::ClientId::FactoryCloud
+            .data()
+            .resolve_path_with_env_strategy(report_home_path, false),
+    );
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // --home intentionally skips Factory auth preflight. Its still-readable
+    // stale identity must not become a fallback in either CLI report path.
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(real_home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline", "--home", report_home_path])
+            .args(args)
+            .args(["--client", "factory-cloud", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let models = run(&["models", "--json"]);
+    assert_eq!(models["totalInput"], 12);
+    assert_eq!(models["totalOutput"], 3);
+    assert_eq!(models["entries"].as_array().unwrap().len(), 1);
+    let graph = run(&["graph"]);
+    assert_eq!(graph["summary"]["totalTokens"], 15);
+    let sources = graph["contributions"][0]["clients"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["client"], "factory-cloud");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
+}
+
+#[test]
+fn test_factory_cloud_diagnostics_ignore_unverified_sidecar() {
+    let home = TempDir::new().unwrap();
+    let cache = sandbox_config_dir(home.path()).join("factory-cloud-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let counts = run(&["clients", "--json", "--no-spinner"]);
+    let factory = counts["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "factory-cloud")
+        .unwrap();
+    assert_eq!(factory["messageCount"], 1);
+
+    let explain = run(&["pricing", "explain", "--json", "--no-spinner"]);
+    let models: Vec<_> = explain
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["client"] == "factory-cloud")
+        .map(|row| row["rawModelId"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["claude-sonnet-4-5"]);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
 }
 
 #[test]
