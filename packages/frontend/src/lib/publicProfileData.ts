@@ -20,6 +20,7 @@ import { calculateIntensity } from "@/lib/utils";
 import {
   PROFILE_PERIODS,
   getProfileDateRange,
+  getRollingYearRange,
   profilePeriodSearch,
   type ProfilePeriod,
   type ReportDateRange,
@@ -41,11 +42,6 @@ function normalizeClientId(id: string): string {
 }
 
 export type PublicProfilePeriod = ProfilePeriod;
-
-interface ProfilePeriodDateRange {
-  start: string;
-  end: string;
-}
 
 function toUtcDateString(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -107,23 +103,6 @@ function getProfileRangeAnchor(
   const utcToday = getUtcToday(now);
   const latest = parseDateKey(latestDate);
   return latest && latest > utcToday ? latest : utcToday;
-}
-
-/** Rolling twelve-month window for the lifetime chart, ending on `end`. */
-function getRollingProfileDateRange(end: Date): ProfilePeriodDateRange {
-  const targetYear = end.getUTCFullYear() - 1;
-  const month = end.getUTCMonth();
-  const lastValidDay = new Date(
-    Date.UTC(targetYear, month + 1, 0),
-  ).getUTCDate();
-  const start = new Date(
-    Date.UTC(targetYear, month, Math.min(end.getUTCDate(), lastValidDay)),
-  );
-
-  return {
-    start: toUtcDateString(start),
-    end: toUtcDateString(end),
-  };
 }
 
 function serializeUpdatedAt(
@@ -204,6 +183,11 @@ export async function getPublicProfileResponse(
   }
 }
 
+type RankRow = {
+  rank: string | number;
+  ranked_users?: string | number;
+};
+
 type ProfileUser = NonNullable<
   Awaited<ReturnType<typeof resolvePublicUsernameOwner>>
 >;
@@ -213,6 +197,7 @@ async function getPublicProfileData(
   period: ProfilePeriod,
   customRange: ReportDateRange | null,
   now: Date,
+  privacyRevision?: string,
 ) {
   // One clock reading for the whole request, so a UTC midnight crossed
   // mid-request cannot put the query and the window on different days.
@@ -289,7 +274,7 @@ async function getPublicProfileData(
       // Shared RANK here on purpose: the leaderboard's all-time tab ranks
       // the same way, so tied users read the same number on both surfaces.
       period === "all"
-        ? db.execute<{ rank: number }>(sql`
+        ? db.execute<RankRow>(sql`
             WITH user_totals AS (
               SELECT
                 s.user_id,
@@ -378,7 +363,7 @@ async function getPublicProfileData(
     const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0));
     periodRange.end = toUtcDateString(new Date(Math.min(rangeAnchor.getTime(), monthEnd.getTime())));
   }
-  const chartRange = periodRange ?? getRollingProfileDateRange(rangeAnchor);
+  const chartRange = periodRange ?? getRollingYearRange(rangeAnchor);
   // Cross-user comparisons use one UTC window for every viewer. Personal
   // totals and charts retain their newest submitted local dates separately.
   // Fetching daily rows from the UTC start above covers both windows.
@@ -392,7 +377,7 @@ async function getPublicProfileData(
       ? hasPeriodRows
         ? unstable_cache(
             () =>
-              db.execute<{ rank: number }>(sql`
+              db.execute<RankRow>(sql`
                 WITH user_totals AS (
                   SELECT
                     s.user_id,
@@ -410,16 +395,18 @@ async function getPublicProfileData(
                 ranked AS (
                   SELECT
                     user_id,
-                    ROW_NUMBER() OVER (ORDER BY total_tokens DESC, total_cost DESC, LOWER(username) ASC, user_id ASC) as rank
+                    ROW_NUMBER() OVER (ORDER BY total_tokens DESC, total_cost DESC, LOWER(username) ASC, user_id ASC) as rank,
+                    COUNT(*) OVER () as ranked_users
                   FROM user_totals
                 )
-                SELECT rank FROM ranked WHERE user_id = ${user.id}
+                SELECT rank, ranked_users FROM ranked WHERE user_id = ${user.id}
               `),
             [
               "profile-period-rank",
               user.id,
               rankingRange.start,
               rankingRange.end,
+              ...(privacyRevision ? [privacyRevision] : []),
             ],
             {
               revalidate: 60,
@@ -439,10 +426,9 @@ async function getPublicProfileData(
         )
       : Promise.resolve(null),
   ]);
-  const rank =
-    Number(
-      (scopedRankResult as unknown as { rank: number }[])[0]?.rank,
-    ) || null;
+  const rankRow = scopedRankResult[0];
+  const rank = Number(rankRow?.rank) || null;
+  const rankedUsers = rank === null ? null : Number(rankRow?.ranked_users) || null;
 
   type ModelData = {
     tokens: number;
@@ -885,6 +871,7 @@ async function getPublicProfileData(
       avatarUrl: user.avatarUrl,
       createdAt: new Date(user.createdAt).toISOString(),
       rank,
+      ...(rankingRange ? { rankedUsers } : {}),
       rankDateRange: rankingRange,
     },
     stats: {
@@ -956,6 +943,7 @@ export async function loadPublicProfileForPage(
   username: string,
   period: PublicProfilePeriod,
   customRange: ReportDateRange | null = null,
+  privacyRevision?: string,
 ): Promise<PublicProfilePageResult> {
   try {
     const user = await resolvePublicUsernameOwner(db, username);
@@ -972,7 +960,7 @@ export async function loadPublicProfileForPage(
     const utcDateKey =
       period === "all" ? "all" : toUtcDateString(getUtcToday(now));
     const data = await unstable_cache(
-      () => getPublicProfileData(user, period, customRange, now),
+      () => getPublicProfileData(user, period, customRange, now, privacyRevision),
       [
         "public-profile-page",
         user.id,
@@ -980,6 +968,7 @@ export async function loadPublicProfileForPage(
         period,
         utcDateKey,
         ...(customRange ? [customRange.start, customRange.end] : []),
+        ...(privacyRevision ? [privacyRevision] : []),
       ],
       {
         revalidate: 60,

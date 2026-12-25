@@ -28,6 +28,7 @@ import {
   ProfileOverview,
   ProfileTabBar,
   ProfileUsageChart,
+  ProfileWrappedBanner,
   reconcileContributionSelectionRange,
   resolveContributionRange,
   resolveContributionSelectedDate,
@@ -361,6 +362,8 @@ export default function ProfilePageClient({
               includes imported history
             </BackfillBadge>
           )}
+
+          <ProfileWrappedBanner username={user.username} />
 
           <ViewControls aria-label="Profile data views">
             <TabsScroller>
@@ -1046,7 +1049,6 @@ const InsightsTitle = styled.h2`
   color: var(--service-text);
   font-size: 0.9375rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const InsightsDescription = styled.p`
