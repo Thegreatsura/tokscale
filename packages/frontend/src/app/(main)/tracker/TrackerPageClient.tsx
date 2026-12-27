@@ -47,7 +47,7 @@ export const TRACKER_FAQ: TrackerFaq[] = [
   {
     question: "Does Tokscale read my prompts or code?",
     answer:
-      "It reads your agents' local session files to count tokens, but it never sends prompts, responses, code, file names, or API keys. Run tokscale submit --dry-run to see exactly what a submission contains.",
+      "It reads your agents' local session files to count tokens, but it never sends prompts, responses, code, file names, or API keys. Run tokscale submit --dry-run to preview usage totals, not the full list of metadata.",
   },
   {
     question: "How is cost estimated?",
@@ -147,7 +147,7 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
           <Container>
             <Header>
               <SectionTitle id="tracker-flow-title">From your logs to your profile.</SectionTitle>
-              <Lead>Tokscale runs on your machine. Only counts cross to tokscale.ai, and only when you submit.</Lead>
+              <Lead>Tokscale runs on your machine. Submitting shares usage totals and metadata, including configured MCP server names.</Lead>
             </Header>
             <FlowDiagram agents={agents} />
           </Container>
@@ -199,7 +199,7 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
         <Section aria-labelledby="tracker-data-title">
           <Container>
             <Header>
-              <SectionTitle id="tracker-data-title">Counts leave your machine. Content does not.</SectionTitle>
+              <SectionTitle id="tracker-data-title">What leaves your machine when you submit?</SectionTitle>
             </Header>
             <Ledger>
               <LedgerSide aria-labelledby="tracker-data-sends">
@@ -229,7 +229,11 @@ export function TrackerPageClient({ agents, stats }: { agents: SupportedAgent[];
                   uploaded.
                 </li>
                 <li>
-                  Delete submitted data or your whole account in <Link href="/settings">Settings</Link>.
+                  MCP server names are public by default. In <Link href="/settings?section=visibility">Settings &gt; Visibility</Link>, you can
+                  hide individual names or all current and future names without stopping collection.
+                </li>
+                <li>
+                  Delete submitted data or your whole account in <Link href="/settings?section=data">Settings &gt; Data</Link>.
                 </li>
                 <li>
                   The CLI is MIT licensed and the web app is AGPL-3.0.{" "}
@@ -447,8 +451,6 @@ const Hero = styled.section`
   position: relative;
   z-index: 1;
   padding: 128px 0 56px;
-  /* The same faint blue glow as the home hero. */
-  background: var(--v2-glow);
 
   @media (max-width: 720px) {
     padding: 112px 0 40px;

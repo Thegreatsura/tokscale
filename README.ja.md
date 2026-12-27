@@ -74,7 +74,7 @@
 | <img width="48px" src=".github/assets/client-codebuff.png" alt="Codebuff" /> | [Codebuff](https://codebuff.com/) | `~/.config/manicode/` (+ `manicode-dev`、`manicode-staging`; `CODEBUFF_DATA_DIR` でオーバーライド可能) |
 | <img width="48px" src=".github/assets/client-freebuff.png" alt="Freebuff" /> | [Freebuff](https://github.com/CodebuffAI/freebuff) | Codebuff と同じ `~/.config/manicode/` を共有（同一ランタイム）；トークン使用量はトランスクリプトから推定（ローカル使用量なし；`FREEBUFF_DATA_DIR` でオーバーライド可能） |
 | <img width="48px" src=".github/assets/client-droid.png" alt="Droid" /> | [Droid (Factory Droid)](https://factory.ai/) | `~/.factory/sessions/` |
-| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` |
+| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` と Pi Roam のセッションストア（macOS: `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`；Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite`；Windows: `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite`） |
 | <img width="48px" src="https://omp.sh/favicon-180x180.png" alt="Oh My Pi" /> | [omp (Oh My Pi)](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/**/*.jsonl` |
 | <img width="48px" src=".github/assets/client-senpi.png" alt="Senpi" /> | [Senpi (OmO Native)](https://github.com/code-yeongyu/senpi) | `~/.senpi/agent/sessions/` (`SENPI_CODING_AGENT_DIR` でオーバーライド可能) および `~/.omo/agent/sessions/`（OmO Native、omo-ai 5.1.0+）、さらに各プロジェクトの `.omo/senpi-task/children/` にあるタスク子セッション。その他の OmO の場所は `scanner.extraScanPaths.senpi` で追加 |
 | <img width="48px" src="https://github.com/getkimchi.png" alt="Kimchi" /> | [Kimchi Coding](https://kimchi.dev/) | `~/.config/kimchi/harness/sessions/`（`KIMCHI_CODING_AGENT_DIR` でオーバーライド可能） |
@@ -1567,6 +1567,7 @@ AIコーディングツールはクロスプラットフォームの場所にセ
 | Cursor | API同期 | API同期 | Cursor API から取得したデータを `usage*.json` としてキャッシュ（旧形式の `usage*.csv` キャッシュも引き続き読み込み）；デスクトップ自動ログインは `state.vscdb` の認証のみ；ローカルの `~/.cursor` セッションデータは解析しない |
 | Droid | `~/.factory/` | `%USERPROFILE%\.factory\` | すべてのプラットフォームで同じパス |
 | Pi | `~/.pi/` | `%USERPROFILE%\.pi\` | すべてのプラットフォームで同じパス |
+| Pi Roam | `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`； Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite` | `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite` | `pi` クライアントとして集計 |
 | Oh My Pi | `~/.omp/` | `%USERPROFILE%\.omp\` | すべてのプラットフォームで同じパス（[Oh My Pi](https://github.com/can1357/oh-my-pi)） |
 | Kimchi Coding | `~/.config/kimchi/harness/sessions/` | `%USERPROFILE%\.config\kimchi\harness\sessions\` | `KIMCHI_CODING_AGENT_DIR` 環境変数でオーバーライド可能；Pi互換のJSONLセッション |
 | Kimi CLI | `~/.kimi/` | `%USERPROFILE%\.kimi\` | すべてのプラットフォームで同じパス |
@@ -1637,7 +1638,7 @@ Tokscaleは以下の場所に設定を保存します：
 | プラットフォーム | デフォルト | 設定ファイル | 無効化設定 | ソース |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30日** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [ドキュメント](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | 無効 | `$GEMINI_CLI_HOME/settings.json`（フォールバック: `~/.gemini/settings.json`） | `"general.sessionRetention.enabled": false` | [ドキュメント](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | 自動削除が有効（30 日間保持） | `~/.gemini/settings.json` または `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [ドキュメント](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | 無効 | N/A | クリーンアップ機能なし | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | 無効 | N/A | クリーンアップ機能なし | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1656,9 +1657,10 @@ Tokscaleは以下の場所に設定を保存します：
 
 ### Gemini CLI
 
-**デフォルト**: クリーンアップ無効（セッションは永久に保持）
+設定を指定しない場合、Gemini CLI v0.74.1 は[デフォルトで 30 日を過ぎたセッションを自動削除します](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419)。`general.sessionRetention` の設定を削除すると、[デフォルトの自動削除が再び有効になることがあります](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298)。
 
-クリーンアップを有効にしてから無効にしたい場合は、`$GEMINI_CLI_HOME/settings.json`（フォールバック: `~/.gemini/settings.json`）で削除するか`enabled: false`に設定：
+Tokscale 用にローカル履歴を残すには、上の表にある設定ファイルで、他の設定を残したまま `general.sessionRetention.enabled` を明示的に `false` に設定します。
+
 ```json
 {
   "general": {
@@ -1669,17 +1671,7 @@ Tokscaleは以下の場所に設定を保存します：
 }
 ```
 
-または非常に長い保持期間を設定：
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+セッション履歴を多く残すほど、ローカルのディスク使用量が増えます。
 
 ### Codex CLI
 
@@ -1895,6 +1887,8 @@ Tokscaleは、`provider`、`model`、`usage` フィールドを持つネイテ�
 usageのないレコードはトークン数に加算されません。独立したusageは、報告されたコストがある場合はそれを保持し、ない場合は既存の価格データを使用します。
 
 この動作は、Pi、Oh My Pi、Senpi、Kimchi Coding、Prime AgentのPi形式パーサーに適用されます。Prime Agentの独立したusageは、アシスタント完了の照合に入りません。コピーされたレコードは重複除去の識別子を保持します。Kimchiは既存のセッションスコープの識別子を保持します。アップグレード後にパーサーキャッシュは無効化されるため、Tokscaleはセッションを再度読み取ります。
+
+Pi のマルチエージェントアプリである Pi Roam は JSONL を書き込みません。各セッションは、データディレクトリ（macOS: `~/Library/Application Support/Pi/`；Linux: `$XDG_DATA_HOME/pi/`、デフォルト `~/.local/share/pi/`；Windows: `%LOCALAPPDATA%\Pi\`）の `pis/<pi>/workers/<session>/store.sqlite` に SQLite ストアを持ち、Tokscale はこれを同じ `pi` クライアントとして集計します。各サブエージェントは、それを開始したセッションに紐づく独立したセッションになり、フォークした会話は自身の応答だけを加算します。コンパクション、プロンプトキャッシュの更新、別のツールの中から呼び出されたツールは集計しません。Pi Roam はこれらをリクエスト時刻のない会話ごとの合計にだけ加算するためです。`pis/<pi>/server/store.sqlite` にはセッション名やフォルダーとともに認証情報が含まれるため、Tokscale はこのファイルを開きません。そのため、これらのセッションにはタイトルとワークスペースが表示されません。`--dir` でデータディレクトリの外に置いた Pi は検出されません。
 
 ### Senpi (OmO Native)
 
