@@ -1124,6 +1124,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
         .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("COPILOT_HOME")
@@ -1177,6 +1178,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
         .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("COPILOT_HOME")
@@ -3106,6 +3108,7 @@ fn test_openclaw_checkpoint_snapshots_do_not_inflate_cli_aggregates_or_warm_cach
     assert_eq!(json["totalMessages"].as_i64(), Some(0));
     assert_eq!(json["totalInput"].as_i64(), Some(0));
     assert_eq!(json["totalOutput"].as_i64(), Some(0));
+    assert_eq!(json["totalReasoning"], 0);
     assert!(json["entries"].as_array().unwrap().is_empty());
 }
 
@@ -4939,19 +4942,19 @@ fn test_models_counts_codex_reasoning_once_across_groupings() {
         "client,session,model",
         "machine,model",
     ] {
-        let output = offline_cmd_with_home(tmp.path())
-            .args([
-                "--no-spinner",
-                "--offline",
-                "models",
-                "--light",
-                "-c",
-                "codex",
-                "--group-by",
-                group,
-            ])
-            .assert()
-            .success();
+        let models = |format: &str| {
+            offline_cmd_with_home(tmp.path())
+                .args(["--no-spinner", "--offline", "models", format])
+                .args(["-c", "codex", "--group-by", group])
+                .assert()
+                .success()
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(&models("--json").get_output().stdout).unwrap();
+        assert_eq!(json["totalReasoning"], 1000, "{group}");
+        assert_eq!(json["entries"][0]["reasoning"], 1000, "{group}");
+
+        let output = models("--light");
         let table = String::from_utf8_lossy(&output.get_output().stdout);
         assert!(
             table.contains("1 messages, 13,000 tokens"),
@@ -6426,6 +6429,145 @@ fn test_clients_command_includes_claude_transcripts_text() {
 }
 
 #[test]
+fn test_clients_codex_thread_index_matches_rollout_copies_once() {
+    let tmp = create_empty_fixture_dir();
+    // This CODEX_HOME routes both copies to OpenClaw for usage accounting.
+    let root = tmp.path().join(".openclaw/agents/main/agent/codex-home");
+    let a = "550e8400-e29b-41d4-a716-446655440000";
+    let b = "550e8400-e29b-41d4-a716-446655440001";
+    for folder in ["sessions", "archived_sessions"] {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("rollout-2026-08-30T10-00-00-{a}.jsonl")),
+            "",
+        )
+        .unwrap();
+    }
+    let db = root.join("state_5.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, thread_source TEXT,
+                              title TEXT, tokens_used INTEGER)",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads VALUES (?1, 'cli', NULL, 'private-title', 999999),
+                                    (?2, 'subagent', 'subagent', 'private-title', 999999)",
+        [a, b],
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    let mut permissions = fs::metadata(&db).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&db, permissions).unwrap();
+
+    for json in [true, false] {
+        let mut cmd = cmd_with_home(tmp.path());
+        cmd.env("CODEX_HOME", &root)
+            .args(["--no-spinner", "--offline", "clients"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for secret in [a, b, "private-title", "999999", "state_5.sqlite"] {
+            assert!(!stdout.contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+        if json {
+            let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let codex = result["clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["client"] == "codex")
+                .unwrap();
+            assert_eq!(codex["messageCount"], 0);
+            assert_eq!(
+                codex["codexThreadIndex"],
+                serde_json::json!({
+                    "status": "available", "indexed": 2, "matched": 1, "unconfirmed": 1
+                })
+            );
+        } else {
+            assert!(stdout.contains("2 indexed, 1 matched, 1 unconfirmed"));
+        }
+    }
+    assert_eq!(fs::read(db).unwrap(), before);
+}
+
+#[test]
+fn test_clients_codex_thread_index_uses_relocated_sqlite_home() {
+    let tmp = create_empty_fixture_dir();
+    let explicit_home = tmp.path().join("custom-home");
+    let root = explicit_home.join(".codex");
+    let sessions = root.join("sessions/2026/08/30");
+    let env_index = tmp.path().join("env-index");
+    let config_index = root.join("config-index");
+    let thread = "550e8400-e29b-41d4-a716-446655440000";
+    let rollout = "550e8400-e29b-41d4-a716-446655440001";
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join(format!(
+            "rollout-2026-08-30T10-00-00-{thread}_{rollout}.jsonl.zst"
+        )),
+        zstd::encode_all(&b""[..], 0).unwrap(),
+    )
+    .unwrap();
+
+    for (dir, ids) in [
+        (&root, &[][..]),
+        (&env_index, &[thread][..]),
+        (&config_index, &[thread, rollout][..]),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY)")
+            .unwrap();
+        for &id in ids {
+            conn.execute("INSERT INTO threads VALUES (?1)", [id])
+                .unwrap();
+        }
+    }
+
+    let assert_coverage = |args: &[&str], indexed, matched, unconfirmed| {
+        let output = cmd_with_home(tmp.path())
+            .env("CODEX_HOME", &root)
+            .env("CODEX_SQLITE_HOME", &env_index)
+            .args(args)
+            .args(["--no-spinner", "--offline", "clients", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let codex = result["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client"] == "codex")
+            .unwrap();
+        assert_eq!(
+            codex["codexThreadIndex"],
+            serde_json::json!({
+                "status": "available", "indexed": indexed, "matched": matched,
+                "unconfirmed": unconfirmed
+            })
+        );
+    };
+    assert_coverage(&[], 1, 1, 0);
+    fs::write(root.join("config.toml"), r#"sqlite_home = "config-index""#).unwrap();
+    assert_coverage(&[], 2, 1, 1);
+    assert_coverage(&["--home", explicit_home.to_str().unwrap()], 0, 0, 0);
+}
+
+#[test]
 fn test_clients_json_explains_cloud_coverage_without_running_providers() {
     let tmp = create_codex_fixture_dir();
     let projects = tmp.path().join(".claude/projects/test-project");
@@ -6491,6 +6633,47 @@ fn test_clients_json_explains_cloud_coverage_without_running_providers() {
         "clients without diagnostics must omit the key: {gemini}"
     );
     assert!(json.get("codexAccountActivity").is_none());
+}
+
+#[test]
+fn test_clients_gemini_retention_uses_user_settings_with_legacy_sessions() {
+    let tmp = create_empty_fixture_dir();
+    let profile = tmp.path().join("profile");
+    let chats = profile.join("tmp/project/chats");
+    fs::create_dir_all(&chats).unwrap();
+    fs::write(
+        chats.join("session-demo.jsonl"),
+        r#"{"sessionId":"demo","projectHash":"project","startTime":"2026-12-02T12:00:00Z","lastUpdated":"2026-12-02T12:01:00Z"}
+{"id":"message","type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-12-02T12:01:00Z","tokens":{"input":120,"output":30,"total":150}}"#,
+    ).unwrap();
+    fs::create_dir(profile.join(".gemini")).unwrap();
+    let settings = profile.join(".gemini/settings.json");
+    let config = r#"{
+        // keep one week
+        "general": {"sessionRetention": {"enabled": true, /* local history */ "maxAge": "7d"}},
+        "unrelated": "https://example.com/\"/* literal */"
+    }"#;
+    fs::write(&settings, config).unwrap();
+
+    let mut cmd = cmd_with_home(tmp.path());
+    cmd.env("GEMINI_CLI_HOME", &profile)
+        .args(["--no-spinner", "--offline", "clients"]);
+    let terminal = cmd.assert().success();
+    let json = cmd.arg("--json").assert().success();
+    let report: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    let row = report["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "gemini")
+        .unwrap();
+    assert_eq!(row["messageCount"], 1);
+    let diagnostic = &row["diagnostics"][0];
+    assert_eq!(diagnostic["severity"], "info");
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(message.contains("7d") && !message.contains("30"));
+    terminal.stdout(predicate::str::contains(message.to_owned()));
+    assert_eq!(fs::read_to_string(settings).unwrap(), config);
 }
 
 #[test]
@@ -10173,6 +10356,13 @@ fn rejects_filters_before_subcommands() {
         (&["--yesterday", "hourly", "--json"], "--yesterday"),
         (&["--week", "time-metrics", "--json"], "--week"),
         (&["--month", "tui"], "--month"),
+        (&["--json", "models", "-c", "codex"], "--json"),
+        (&["--json", "monthly"], "--json"),
+        (&["--json", "hourly"], "--json"),
+        (&["--json", "sessions"], "--json"),
+        (&["--json", "time-metrics"], "--json"),
+        (&["--group-by", "model", "models", "--json"], "--group-by"),
+        (&["--group-by=client,model", "models"], "--group-by"),
     ] {
         cmd_with_home(tmp.path())
             .args(["--no-spinner", "--offline"])
@@ -10201,7 +10391,7 @@ fn report_filter_placement() {
         concat!(
             r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
             "\n",
-            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":95,"output_tokens":5}}}}"#,
+            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"output_tokens":3000,"reasoning_output_tokens":1000}}}}"#,
         ),
     ).unwrap();
     fs::write(
@@ -10222,17 +10412,27 @@ fn report_filter_placement() {
             .success();
         serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
     };
-    for (args, expected) in [
-        (&["models", "--json"][..], 500),
-        (&["models", "--json", "-c", "codex"], 100),
-        (&["models", "--json", "--since", "2026-01-03"], 400),
-        (&["--json", "-c", "codex"], 100),
-        (&["models", "--json", "-c", "codex", "-c", "pi"], 500),
-        (&["models", "--json", "-c", "codex,pi"], 500),
+    for (args, expected, rows) in [
+        (&["models", "--json"][..], 13_400, 2),
+        (&["models", "--json", "-c", "codex"], 13_000, 1),
+        (&["models", "--json", "--since", "2026-01-03"], 400, 1),
+        (&["--json", "-c", "codex"], 13_000, 1),
+        (&["models", "--json", "-c", "codex", "-c", "pi"], 13_400, 2),
+        (&["models", "--json", "-c", "codex,pi"], 13_400, 2),
+        (&["models", "--json", "--group-by", "model"], 13_400, 1),
+        (&["--json", "--group-by", "model"], 13_400, 1),
     ] {
         let report = run(args);
+        let entries = report["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), rows, "{args:?}");
+        let reasoning: u64 = entries
+            .iter()
+            .map(|entry| entry["reasoning"].as_u64().unwrap())
+            .sum();
         assert_eq!(
-            report["totalInput"].as_u64().unwrap() + report["totalOutput"].as_u64().unwrap(),
+            report["totalInput"].as_u64().unwrap()
+                + report["totalOutput"].as_u64().unwrap()
+                + reasoning,
             expected,
             "{args:?}"
         );
@@ -10241,7 +10441,7 @@ fn report_filter_placement() {
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(sessions["sessions"][0]["client"], "codex");
     assert_eq!(
-        run(&["graph", "--year", "2025"])["summary"]["totalTokens"],
+        run(&["--json", "graph", "--year", "2025"])["summary"]["totalTokens"],
         0
     );
 }

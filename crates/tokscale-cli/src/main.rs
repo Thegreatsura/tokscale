@@ -21,7 +21,9 @@ mod warp;
 use crate::tui::client_ui;
 use crate::ui_glyphs::Glyphs;
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    parser::ValueSource, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -837,11 +839,26 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
 }
 
 impl Cli {
-    fn validate_filter_placement(&self) -> Result<()> {
+    fn parse_with_filter_placement(mut matches: clap::ArgMatches) -> Result<Self> {
+        let explicit_group_by = matches.value_source("group_by") == Some(ValueSource::CommandLine);
+        let cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.validate_filter_placement(explicit_group_by)?;
+        Ok(cli)
+    }
+
+    fn validate_filter_placement(&self, explicit_group_by: bool) -> Result<()> {
         // Only the bare command reads the root filters. Subcommands parse their own.
-        if self.command.is_none() {
+        let Some(command) = &self.command else {
             return Ok(());
-        }
+        };
+        let report_has_json_option = matches!(
+            command,
+            Commands::Models { .. }
+                | Commands::Monthly { .. }
+                | Commands::Hourly { .. }
+                | Commands::Sessions { .. }
+                | Commands::TimeMetrics { .. }
+        );
 
         let misplaced: Vec<_> = [
             (!self.clients.clients.is_empty(), "-c/--client"),
@@ -852,13 +869,18 @@ impl Cli {
             (self.date.since.is_some(), "--since"),
             (self.date.until.is_some(), "--until"),
             (self.date.year.is_some(), "--year"),
+            (self.json && report_has_json_option, "--json"),
+            (
+                explicit_group_by && matches!(command, Commands::Models { .. }),
+                "--group-by",
+            ),
         ]
         .into_iter()
         .filter_map(|(set, flag)| set.then_some(flag))
         .collect();
         anyhow::ensure!(
             misplaced.is_empty(),
-            "Move {} after the subcommand or remove unsupported filters. Filters before a subcommand would be ignored.",
+            "Move {} after the subcommand or remove unsupported options. These options would otherwise be ignored.",
             misplaced.join(", ")
         );
         Ok(())
@@ -868,8 +890,7 @@ impl Cli {
 fn main() -> Result<()> {
     use std::io::IsTerminal;
 
-    let cli = Cli::parse();
-    cli.validate_filter_placement()?;
+    let cli = Cli::parse_with_filter_placement(Cli::command().get_matches())?;
     if cli.debug {
         tokscale_core::enable_codex_usage_debug();
     }
@@ -2807,6 +2828,7 @@ fn run_models_report(
             total_output: i64,
             total_cache_read: i64,
             total_cache_write: i64,
+            total_reasoning: i64,
             total_messages: i32,
             total_cost: f64,
             processing_time_ms: u32,
@@ -2819,6 +2841,10 @@ fn run_models_report(
             diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
         }
 
+        let total_reasoning = report
+            .entries
+            .iter()
+            .fold(0_i64, |total, entry| total.saturating_add(entry.reasoning));
         let output = ModelReportJson {
             group_by: group_by.to_string(),
             entries: report
@@ -2868,6 +2894,7 @@ fn run_models_report(
             total_output: report.total_output,
             total_cache_read: report.total_cache_read,
             total_cache_write: report.total_cache_write,
+            total_reasoning,
             total_messages: report.total_messages,
             total_cost: report.total_cost,
             processing_time_ms: report.processing_time_ms,
@@ -4927,8 +4954,9 @@ fn capitalize_client(client: &str) -> String {
 
 fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
     use tokscale_core::{
-        built_in_extra_scan_paths_for, extra_scan_paths_for, parse_local_clients,
-        sessions::codex::CODEX_HEADLESS_AGENT, ClientId, LocalParseOptions,
+        built_in_extra_scan_paths_for, extra_scan_paths_for,
+        parse_local_clients_with_codex_rollouts, sessions::codex::CODEX_HEADLESS_AGENT, ClientId,
+        LocalParseOptions,
     };
 
     let explicit_home_dir = home_dir;
@@ -4940,7 +4968,7 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     let home_dir_str = home_dir.to_string_lossy().to_string();
 
-    let parsed = parse_local_clients(LocalParseOptions {
+    let options = LocalParseOptions {
         home_dir: Some(home_dir_str.clone()),
         use_env_roots,
         clients: Some(
@@ -4953,8 +4981,10 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         until: None,
         year: None,
         scanner_settings: scanner_settings.clone(),
-    })
-    .map_err(|e| anyhow::anyhow!(e))?;
+    };
+    let mut rollout_ids = std::collections::HashSet::new();
+    let parsed = parse_local_clients_with_codex_rollouts(options, Some(&mut rollout_ids))
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let headless_roots =
         tokscale_core::scanner::headless_roots_with_env_strategy(&home_dir_str, use_env_roots);
@@ -4980,6 +5010,8 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         extra_paths: Vec<ExtraPath>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        codex_thread_index: Option<client_diagnostics::ThreadIndexCoverage>,
     }
 
     #[derive(serde::Serialize)]
@@ -5314,17 +5346,25 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }),
             );
 
-            let diagnostics =
-                client_diagnostics::diagnostics_for_clients_row(client, &home_dir, use_env_roots);
+            let message_count = parsed.counts.get(client);
+            let diagnostics = client_diagnostics::diagnostics_for_clients_row(
+                client,
+                &home_dir,
+                use_env_roots,
+                message_count,
+            );
 
             ClientRow {
                 client: client.as_str().to_string(),
                 label,
+                codex_thread_index: (client == ClientId::Codex).then(|| {
+                    client_diagnostics::codex_thread_index(&home_dir, use_env_roots, &rollout_ids)
+                }),
                 sessions_path,
                 sessions_path_exists,
                 additional_paths,
                 legacy_paths,
-                message_count: parsed.counts.get(client),
+                message_count,
                 headless_supported,
                 headless_paths,
                 headless_message_count,
@@ -5469,6 +5509,9 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                 );
             }
 
+            if let Some(coverage) = row.codex_thread_index {
+                println!("  {}", coverage.to_string().bright_black());
+            }
             for diagnostic in &row.diagnostics {
                 println!(
                     "  {}",
@@ -10236,14 +10279,17 @@ mod tests {
         assert!(Cli::try_parse_from(["tokscale", "--client", ""]).is_err());
     }
 
+    fn parse_with_placement<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Cli> {
+        Cli::parse_with_filter_placement(Cli::command().try_get_matches_from(args)?)
+    }
+
     #[test]
     fn global_flags_work_on_either_side_of_the_subcommand() {
         for args in [
             ["--no-spinner", "--offline", "--home", "fixture", "models"],
             ["models", "--no-spinner", "--offline", "--home", "fixture"],
         ] {
-            let cli = Cli::try_parse_from(["tokscale"].into_iter().chain(args)).unwrap();
-            cli.validate_filter_placement().unwrap();
+            let cli = parse_with_placement(["tokscale"].into_iter().chain(args)).unwrap();
             assert!(cli.no_spinner && cli.offline);
             assert_eq!(cli.home.as_deref(), Some("fixture"));
         }
@@ -10252,6 +10298,9 @@ mod tests {
     #[test]
     fn headless_source_filters_are_not_root_filters() {
         let args = [
+            "--json",
+            "--group-by",
+            "model",
             "--client",
             "codex",
             "--since",
@@ -10260,13 +10309,12 @@ mod tests {
             "--home",
             "/source",
         ];
-        let cli = Cli::try_parse_from(
+        let cli = parse_with_placement(
             ["tokscale", "--no-spinner", "headless", "codex", "--"]
                 .into_iter()
                 .chain(args),
         )
         .unwrap();
-        cli.validate_filter_placement().unwrap();
         assert!(!cli.offline);
         assert!(cli.home.is_none());
         let Some(Commands::Headless {
@@ -10280,7 +10328,7 @@ mod tests {
 
     #[test]
     fn submit_filter_placement() {
-        let before = Cli::try_parse_from([
+        let error = parse_with_placement([
             "tokscale",
             "--no-spinner",
             "--client",
@@ -10290,13 +10338,14 @@ mod tests {
             "submit",
             "--dry-run",
         ])
-        .unwrap();
-        let error = before.validate_filter_placement().unwrap_err().to_string();
+        .err()
+        .unwrap()
+        .to_string();
         assert!(error.contains("--client"));
         assert!(error.contains("--since"));
         assert!(error.contains("after the subcommand"));
 
-        let after = Cli::try_parse_from([
+        let after = parse_with_placement([
             "tokscale",
             "--no-spinner",
             "submit",
@@ -10307,7 +10356,6 @@ mod tests {
             "--dry-run",
         ])
         .unwrap();
-        after.validate_filter_placement().unwrap();
         let Some(Commands::Submit {
             clients,
             date,
