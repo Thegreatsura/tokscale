@@ -1826,6 +1826,19 @@ fn matches_flush_filter(message: &UnifiedMessage, context: &FlushContext<'_>) ->
         )
 }
 
+// A gateway or sibling snapshot can resolve a provisional model. A source
+// estimate (e.g. Hermes SQLite) can also bypass catalog pricing entirely.
+fn needs_pricing_warning(message: &UnifiedMessage) -> bool {
+    use sessions::EstimateStatus::*;
+    !message.has_authoritative_cost()
+        && message.tokens.total() > 0
+        && match message.estimate_status {
+            PartialEstimate | StaleEstimate => true,
+            Unpriced => message.cost_source == CostSource::Unknown,
+            CurrentEstimate | Authoritative => false,
+        }
+}
+
 /// Apply the post-filter parse tail to a message whose source eligibility has
 /// already been decided. The OpenCodex overlay can alter model/provider without
 /// changing the original client or Synthetic selection.
@@ -1847,6 +1860,9 @@ fn flush_retained_message<S: MessageSink>(
         message.machine_label = Some(SharedStr::from(local));
     }
 
+    if needs_pricing_warning(&message) {
+        pricing::warn_incomplete_pricing(&message.model_id);
+    }
     sink.accept_with_estimate_source(message, estimate_source);
 }
 
@@ -5415,19 +5431,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::empryo::parse_empryo_file,
     );
 
-    // Sable's usage log is a single append-only file; rows carry a stable
-    // event id, so the dedup pass collapses copies of the log synced between
-    // machines.
-    parse_cached_lane_deduped(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::Sable,
-        sessions::sable::parse_sable_file,
-    );
-
     // Muse Code `model_completed` records carry usage but never a cost, so
     // every message leaves the parser at 0.0 and pricing is its only cost
     // source. That makes the generic source cache safe here — unlike Junie
@@ -6079,9 +6082,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    all_messages.extend(sessions::kiro::suppress_snapshots_covered_by_executions(
-        kiro_file_messages,
-    ));
+    let mut kiro_merged =
+        sessions::kiro::suppress_snapshots_covered_by_executions(kiro_file_messages);
+    // A snapshot can identify an execution that had no model at first parse.
+    for message in &mut kiro_merged {
+        if message.estimate_status == sessions::EstimateStatus::Unpriced {
+            apply_pricing_if_available(message, pricing);
+        }
+    }
+    all_messages.extend(kiro_merged);
 
     if let Some(db_path) = &scan_result.kiro_db {
         let mut kiro_db_messages: Vec<UnifiedMessage> = sessions::kiro::parse_kiro_sqlite(db_path)
@@ -8326,9 +8335,6 @@ fn apply_pricing_if_available(
     let stale =
         message.cost > 0.0 || message.estimate_status == sessions::EstimateStatus::StaleEstimate;
     let Some(pricing) = pricing else {
-        if message.tokens.total() > 0 {
-            pricing::warn_incomplete_pricing(&message.model_id);
-        }
         message.cost = 0.0;
         message.cost_source = CostSource::Unknown;
         message.estimate_status = if stale {
@@ -8338,7 +8344,7 @@ fn apply_pricing_if_available(
         };
         return;
     };
-    let estimate = pricing.estimate_message(message);
+    let estimate = pricing.estimate_before_reconciliation(message);
     message.cost = estimate.cost;
     message.estimate_status = if estimate.coverage {
         sessions::EstimateStatus::CurrentEstimate
@@ -9579,21 +9585,6 @@ pub fn parse_local_clients_with_codex_rollouts(
     let empryo_count = summed_parsed_message_count(&empryo_msgs);
     counts.set(ClientId::Empryo, empryo_count);
     messages.extend(empryo_msgs);
-
-    let sable_msgs_raw: Vec<UnifiedMessage> = scan_result
-        .get(ClientId::Sable)
-        .par_iter()
-        .flat_map(|path| sessions::sable::parse_sable_file(path))
-        .collect();
-    let mut sable_seen: HashSet<String> = HashSet::new();
-    let sable_msgs: Vec<ParsedMessage> = sable_msgs_raw
-        .into_iter()
-        .filter(|message| should_keep_deduped_message(&mut sable_seen, message))
-        .map(|message| unified_to_parsed(&message))
-        .collect();
-    let sable_count = summed_parsed_message_count(&sable_msgs);
-    counts.set(ClientId::Sable, sable_count);
-    messages.extend(sable_msgs);
 
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)
@@ -15085,6 +15076,12 @@ mod tests {
 
         let timezone = crate::bucket_tz::BucketTimezone::Local;
         let messages = super::parse_hermes_sqlite_with_pricing(&db_path, None, &timezone);
+        for row in &messages {
+            assert_eq!(
+                super::needs_pricing_warning(row),
+                row.session_id == "legacy-zero"
+            );
+        }
         let sessions = crate::aggregator::aggregate_by_session_v2(messages.clone());
         for (id, kind, cost, tokens) in [
             (
