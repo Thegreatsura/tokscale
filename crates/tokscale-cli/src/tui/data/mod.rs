@@ -767,7 +767,12 @@ impl DataLoader {
         let messages = if Handle::try_current().is_ok() {
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    let rt = Runtime::new().map_err(|e| e.to_string())?;
+                    // `tokscale serve` loads this way for as long as it runs. See
+                    // `serve_runtime` for why it must not start worker threads.
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
                     rt.block_on(parse_local_unified_messages_with_factory_session(
                         opts,
                         verified_factory_session,
@@ -2431,6 +2436,8 @@ mod tests {
         assert_eq!(clients[63], ClientId::Empryo);
         assert_eq!(clients[64], ClientId::DevinCloud);
         assert_eq!(clients[65], ClientId::FactoryCloud);
+        assert_eq!(clients[66], ClientId::Codeaf);
+        assert_eq!(clients[67], ClientId::Vllm);
     }
 
     #[test]
@@ -2502,6 +2509,8 @@ mod tests {
             "Empryo",
             "Devin Cloud",
             "Factory Cloud",
+            "Code AF",
+            "vLLM",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2563,6 +2572,8 @@ mod tests {
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Proma), 'J');
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Bb), 'Z');
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Qoder), 'Q');
+        assert_eq!(crate::tui::client_ui::hotkey(ClientId::Codeaf), '&');
+        assert_eq!(crate::tui::client_ui::hotkey(ClientId::Vllm), '^');
     }
 
     #[test]
@@ -2715,6 +2726,14 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('$'),
             Some(ClientId::FactoryCloud)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('&'),
+            Some(ClientId::Codeaf)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('^'),
+            Some(ClientId::Vllm)
         );
     }
 

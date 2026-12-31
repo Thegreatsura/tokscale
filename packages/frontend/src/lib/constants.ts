@@ -95,6 +95,8 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   capy: "Capy",
   raven: "Raven",
   empryo: "Empryo",
+  codeaf: "Code AF",
+  vllm: "vLLM",
 };
 
 // Client logos from GitHub CDN (public repo)
@@ -174,6 +176,8 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   capy: `${GITHUB_CDN_BASE}/client-capy.png`,
   raven: "/assets/v2/agents/raven.png",
   empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
+  codeaf: `${GITHUB_CDN_BASE}/client-codeaf.png`,
+  vllm: "https://github.com/vllm-project.png",
 };
 
 export const SOURCE_COLORS: Record<ClientType, string> = {
@@ -246,6 +250,9 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   raven: "#6366F1",
   // Empryo's brand pigment: a green that stays legible on both paper themes.
   empryo: "#1ACB1A",
+  // Code AF: a burnt orange that stays legible on both paper themes.
+  codeaf: "#C2410C",
+  vllm: "#0874B9",
 };
 
 // Derived values

@@ -11,10 +11,12 @@ mod refresh;
 mod self_hosted;
 
 use custom::CustomPricing;
-use lookup::{compute_cost, LookupResult, PricingLookup, ResolutionEvidence, ResolutionKind};
+use lookup::{LookupResult, PricingLookup, ResolutionEvidence, ResolutionKind};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::OnceCell;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::TokenBreakdown;
 
@@ -22,8 +24,40 @@ pub use crate::EstimateSource;
 pub use litellm::ModelPricing;
 pub use refresh::PricingRefreshReport;
 
-static PRICING_SERVICE: OnceCell<Arc<PricingService>> = OnceCell::const_new();
+static PRICING_SERVICE: SharedPricing = SharedPricing::const_new(None);
 static OFFLINE_PRICING_SERVICE: OnceCell<Arc<PricingService>> = OnceCell::const_new();
+
+/// The pricing every report in this process uses, and when it was loaded.
+type SharedPricing = Mutex<Option<(Instant, Arc<PricingService>)>>;
+
+/// How long a running process keeps its pricing. The disk cache lasts as long, so a
+/// short command never loads twice, and a server sees new models and prices.
+const RELOAD_INTERVAL: Duration = Duration::from_secs(cache::CACHE_TTL_SECS);
+
+/// Return the shared pricing, loading it first when it is missing or older than
+/// `max_age`. A failed reload keeps the pricing that is already there.
+async fn load_shared<F>(
+    shared: &SharedPricing,
+    max_age: Duration,
+    load: impl FnOnce() -> F,
+) -> Result<Arc<PricingService>, String>
+where
+    F: Future<Output = Result<PricingService, String>>,
+{
+    let mut shared = shared.lock().await;
+    if let Some((loaded, service)) = shared.as_ref() {
+        if loaded.elapsed() < max_age {
+            return Ok(Arc::clone(service));
+        }
+    }
+    let service = match (load().await, shared.take()) {
+        (Ok(service), _) => Arc::new(service),
+        (Err(_), Some((_, service))) => service,
+        (Err(error), None) => return Err(error),
+    };
+    *shared = Some((Instant::now(), Arc::clone(&service)));
+    Ok(service)
+}
 
 // @keep: documents non-obvious filtering behavior — without this, the next person
 // will wonder why github_copilot entries disappear from the pricing data.
@@ -610,10 +644,7 @@ impl PricingService {
                     .await,
             ));
         }
-        PRICING_SERVICE
-            .get_or_try_init(|| async { Self::fetch_inner().await.map(Arc::new) })
-            .await
-            .map(Arc::clone)
+        load_shared(&PRICING_SERVICE, RELOAD_INTERVAL, Self::fetch_inner).await
     }
 
     /// Fetch and persist each catalog independently, bypassing its freshness TTL.
@@ -821,17 +852,7 @@ impl PricingService {
             };
         };
         let effective_multiplier = context.multiplier(&selected);
-        let base_cost = if selected.source == "Custom" {
-            compute_cost(
-                &selected.pricing,
-                usage.input,
-                usage.output,
-                usage.cache_read,
-                usage.cache_write,
-                usage.cache_write_1h,
-                usage.reasoning,
-            )
-        } else if context.multi_call_aggregate {
+        let base_cost = if context.multi_call_aggregate {
             lookup::compute_cost_for_multi_call_aggregate(&selected, context.upstream_hint, usage)
         } else {
             lookup::compute_cost_for_lookup(&selected, context.upstream_hint, usage)
@@ -901,6 +922,7 @@ impl PricingService {
                 .map(|row| row.uncovered_buckets(&message.tokens))
                 .unwrap_or_default()
         };
+        let pricing_policy = selected.and_then(|row| row.evidence.custom_pricing_policy);
         PricingExplanation {
             client: message.client.to_string(),
             model_id: message.model_id.to_string(),
@@ -930,7 +952,19 @@ impl PricingService {
             matched_provider_id: selected.and_then(|row| row.matched_provider_id.clone()),
             normalized: selected.is_some_and(|row| row.evidence.normalized),
             alias_applied: selected.is_some_and(|row| row.evidence.alias_applied),
-            rate_basis: if authoritative { "reported" } else { "base" },
+            pricing_policy,
+            rate_basis: if authoritative {
+                "reported"
+            } else if pricing_policy == Some(custom::CustomPricingPolicy::FullRequest272k)
+                && lookup::above_full_request_272k(
+                    &message.tokens,
+                    message.pricing_context().multi_call_aggregate,
+                )
+            {
+                "above_272k_tokens"
+            } else {
+                "base"
+            },
             effective_multiplier: if authoritative {
                 1.0
             } else {
@@ -971,6 +1005,7 @@ impl PricingService {
             matched_provider_id: result.matched_provider_id.map(str::to_string),
             evidence: ResolutionEvidence {
                 kind: ResolutionKind::Custom,
+                custom_pricing_policy: result.pricing_policy,
                 candidate_count: 1,
                 price_consensus: true,
                 exact_model_identity: true,
@@ -986,6 +1021,30 @@ impl PricingService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_pricing_is_reloaded_once_it_is_old_and_survives_a_failed_reload() {
+        let shared = SharedPricing::const_new(None);
+        let load = |ok: bool| async move {
+            ok.then(|| {
+                PricingService::new_with_custom(
+                    CustomPricing::default(),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+            })
+            .ok_or_else(|| "offline".to_owned())
+        };
+        let hour = Duration::from_secs(3600);
+        assert!(load_shared(&shared, hour, || load(false)).await.is_err());
+        let first = load_shared(&shared, hour, || load(true)).await.unwrap();
+        let kept = load_shared(&shared, hour, || load(true)).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &kept));
+        let failed = load_shared(&shared, Duration::ZERO, || load(false)).await;
+        assert!(Arc::ptr_eq(&first, &failed.unwrap()));
+        let newer = load_shared(&shared, Duration::ZERO, || load(true)).await;
+        assert!(!Arc::ptr_eq(&first, &newer.unwrap()));
+    }
 
     fn model_pricing(input: f64, output: f64) -> ModelPricing {
         ModelPricing {
@@ -3771,6 +3830,8 @@ pub struct PricingExplanation {
     pub matched_provider_id: Option<String>,
     pub normalized: bool,
     pub alias_applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing_policy: Option<custom::CustomPricingPolicy>,
     pub rate_basis: &'static str,
     pub effective_multiplier: f64,
     pub final_estimate: f64,
